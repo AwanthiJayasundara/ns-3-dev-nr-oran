@@ -2,17 +2,34 @@
 
 > An ns-3, 5G-LENA, and ns-O-RAN research framework for terrestrial/non-terrestrial network (TN/NTN) handover, UAV-assisted coverage, and learning-enabled Near-RT RIC control.
 
-- **Research area:** multi-objective handover optimisation for automated UAV networks
+- **Research area:** service continuity, UAV mobility, backhaul selection, and handover control
 - **Network stack:** ns-3, 5G-LENA NR, and ns-O-RAN
 - **Control:** Near-Real-Time RAN Intelligent Controller (Near-RT RIC) logic modules
 - **License:** GNU General Public License v2.0 (GPL-2.0-only)
 - **Author and maintainer:** Kasunika Awanthi Kumari Jayasundara Mudiyanselage (Awanthi Jayasundara), University College Dublin
 
+## Contents
+
+- [Overview](#overview)
+- [Repository guide](#repository-guide)
+- [Architecture](#architecture)
+- [Main extensions](#main-extensions)
+- [Learning methods and optimisation](#learning-methods-and-optimisation)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Run](#run)
+- [ML workflow](#ml-workflow)
+- [Evaluation metrics](#evaluation-metrics)
+- [Project status](#project-status)
+- [Future external-RIC and testbed integration](#future-external-ric-and-testbed-integration)
+- [Citing](#citing)
+- [License and third-party software](#license-and-third-party-software)
+
 ## Overview
 
 This repository extends ns-3's NR and ns-O-RAN capabilities to study mobility and service continuity in UAV-assisted 5G/6G networks. It provides an end-to-end discrete-event simulation environment in which terrestrial gNBs, non-terrestrial nodes, UAV-mounted gNBs, and mobile user equipment interact with an O-RAN control loop.
 
-The Near-RT RIC collects live radio, mobility, traffic, and cell-load measurements. Configurable logic modules use those measurements to select handover targets, coordinate commands, and support reactive or predictive UAV repositioning. The generated traces expose protocol behaviour, telemetry, and performance metrics needed for reproducible comparison with conventional handover strategies.
+The simulated Near-RT RIC collects radio, mobility, traffic, and cell-load measurements. Configurable logic modules use those measurements to select handover targets, coordinate commands, and support reactive or predictive UAV repositioning. The generated traces expose protocol behaviour, telemetry, and performance metrics needed for reproducible comparison with conventional handover strategies.
 
 The framework supports research on:
 
@@ -22,7 +39,22 @@ The framework supports research on:
 - O-RAN E2 reporting, SQLite data storage, and conflict mitigation;
 - secrecy-aware and sensing-assisted handover decisions;
 - ML-based prediction of underserved-user hotspots; and
-- multi-objective optimisation using radio quality, mobility stability, load, energy, QoS, and security information.
+- sequential UAV control experiments with communication, sensing, and energy feedback.
+
+Each workflow has its own observation inputs, decisions, and evaluation protocol. The supervised heatmap predictors, the UAV sensing reinforcement-learning experiment, and the companion PPO research described below are separate methods.
+
+## Repository guide
+
+| Location | Purpose |
+| --- | --- |
+| [`contrib/oran/model`](contrib/oran/model) | Simulated Near-RT RIC, E2-style reporting, data repositories, commands, and decision logic. |
+| [`contrib/oran/examples`](contrib/oran/examples) | NR handover, UAV mobility, terrestrial/satellite backhaul, and learning examples. |
+| [`contrib/oran/examples/run-uav-xhaul-autonomy-scenarios.sh`](contrib/oran/examples/run-uav-xhaul-autonomy-scenarios.sh) | Four-case terrestrial, UAV, and satellite comparison runner. |
+| [`train_uav_trajectory_final.py`](train_uav_trajectory_final.py) | Supervised underserved-user heatmap training and ONNX export. |
+| [`scratch/uav-isac-drl`](scratch/uav-isac-drl) | Sequential UAV Integrated Sensing and Communication (ISAC) experiment with Double DQN, an ns-3 interface, and evaluation tools. |
+| [`src/nr`](src/nr) | Bundled NR/5G-LENA radio-network implementation. |
+| [`contrib/oran/README.md`](contrib/oran/README.md) | O-RAN module documentation and optional C++ inference-library setup. |
+| `results/` | Experiment outputs. Preserve each run's command, configuration, software revision, and random-run identifier. |
 
 ## Architecture
 
@@ -36,6 +68,305 @@ The implemented closed loop is:
 4. The Near-RT RIC stores reports in an SQLite repository and periodically invokes a logic module.
 5. The logic module selects a target and emits an NR-to-NR handover command.
 6. A Conflict Mitigation Module (CMM) schedules the command for execution at the source gNB.
+
+The E2 terminators and RIC interactions are in-process ns-3 models. This checkout does not expose an external E2AP/SCTP endpoint. The [external-RIC and testbed plan](#future-external-ric-and-testbed-integration) describes that later integration stage.
+
+In the xHaul autonomy scenario, the switching logic also updates the simulated terrestrial/satellite backhaul path and UAV service availability. Handover target selection can then exclude a UAV whose backhaul cannot provide service.
+
+## Main extensions
+
+### NR support for ns-O-RAN
+
+- NR UE cell-information and RSRP/RSRQ reporters;
+- NR and LTE cell-load reports;
+- NR gNB and UE E2 node terminators;
+- NR-to-NR handover commands and trigger reports;
+- NR Fractional Frequency Reuse (FFR) algorithm and service access points;
+- CMM handover coordination and single-command-per-node control; and
+- generic and SQLite-backed O-RAN data repositories.
+
+Most O-RAN extensions are under [`contrib/oran`](contrib/oran). See the [module README](contrib/oran/README.md) for the lower-level model and API documentation.
+
+### Load-aware handover
+
+`OranLmNr2NrRsrpHandoverWithCellLoad` selects targets using:
+
+- an RSRP improvement and configurable hysteresis margin;
+- warm-up, command cooldown, and pending-handover timeout gates;
+- a minimum acceptable target RSRP;
+- an optional maximum number of UEs per cell; and
+- next-best-cell fallback when the strongest candidate is full.
+
+Setting `MaxUesPerCell` to `0` disables the capacity constraint. Pending handovers reserve target capacity so that several decisions in one RIC interval cannot overfill a cell.
+
+### Predictive UAV repositioning
+
+[`train_uav_trajectory_final.py`](train_uav_trajectory_final.py) converts UE trajectories and O-RAN events into time-ordered underserved-user heatmaps. It compares persistence, multilayer perceptron (MLP), convolutional neural network (CNN), and gated recurrent unit (GRU) predictors using chronological training, validation, and test partitions. Selected CNN or GRU models can be exported to ONNX and evaluated inside the simulation.
+
+## Learning methods and optimisation
+
+### Methods included in this repository
+
+| Workflow | Method and purpose | Entry point |
+| --- | --- | --- |
+| Underserved-user heatmap prediction | Persistence baseline, Multilayer Perceptron (MLP), Convolutional Neural Network (CNN), and Gated Recurrent Unit (GRU). The learned models predict the next map from a history of maps. | [`train_uav_trajectory_final.py`](train_uav_trajectory_final.py) |
+| Backhaul-mode imitation | Random Forest, gradient boosting, optional XGBoost, and MLP classifiers learn existing terrestrial/satellite/no-backhaul labels. | [`train-uav-switching-xapp-ai.py`](contrib/oran/examples/train-uav-switching-xapp-ai.py) and [ONNX export](contrib/oran/examples/export-uav-switching-xapp-ai-onnx.py) |
+| Future handover prediction | Logistic regression, decision tree, and Random Forest form an offline benchmark for future handover labels. This benchmark does not replace the runtime handover controller. | [`train-uav-proactive-handover.py`](contrib/oran/examples/train-uav-proactive-handover.py) |
+| Sequential UAV sensing and communication control | Double Deep Q-Network (Double DQN), with online/target MLPs and experience replay. A Gymnasium wrapper exchanges observations and actions with an ns-3 subprocess. | [`scratch/uav-isac-drl/README.md`](scratch/uav-isac-drl/README.md) |
+
+The CNN and GRU heatmap models are supervised forecasters. Their prediction accuracy must be evaluated separately from the network performance obtained when their predictions drive UAV repositioning. The Double-DQN experiment has its own state, actions, reward, and validation protocol.
+
+### Related TNSM PPO controller
+
+**Integration status:** the companion mixed-service controller is developed in a separate Python network simulator. Its full integration into the ns-3/O-RAN scenarios in this checkout is a separate development step. The Double-DQN experiment above is the reinforcement-learning workflow included here.
+
+The companion research objective is:
+
+> Find a decision policy that achieves high average service utility over time.
+
+The control problem considers UAV movement and donor requests alongside backhaul availability, handover interruptions, queueing, service requirements, and energy constraints. Service-demand weights are calculated from traffic activity and configured priorities; the learned policy parameters are the neural-network weights.
+
+The components have different roles:
+
+- **CNN and MLP encoders** learn features from spatial maps and numerical measurements.
+- **Actor** proposes movement and donor requests.
+- **Critic** estimates future cumulative reward.
+- **Proximal Policy Optimisation (PPO)** uses recorded experience and critic estimates to form training losses. Backpropagation and the optimiser update the trainable network parameters.
+- **Lyapunov guidance** derives a reward adjustment from a bounded transformation of the before-and-after queue-and-debt score. The Lyapunov formula calculates the score; it does not predict the future.
+- **Connection guard** evaluates sampled simulator futures and compares predicted utility against quadratic queue-and-debt growth before accepting connection changes.
+
+The high-average-utility statement is the research objective. The companion PPO implementation trains on a discounted composite reward with additional cost terms and Lyapunov guidance. These are distinct mathematical quantities. Adding the guidance does not by itself prove queue stability, packet-delay guarantees, or exact optimisation of the long-run objective. Integration and comparative evaluation must establish the resulting behaviour.
+
+## Requirements
+
+- Linux and Python 3 for the ns-3 build wrapper.
+- CMake 3.20 or later, as declared by the build configuration.
+- A compiler with the C++23 support required by this tree. The declared compiler gates are GCC 11, Clang 17, or AppleClang 15.
+- SQLite development headers and library. The O-RAN module documentation specifies SQLite 3.7.17 or later.
+- ONNX Runtime C++ headers and library for ONNX-enabled examples, including the current xHaul autonomy target.
+- Python training dependencies for the chosen learning workflow. Heatmap training imports NumPy, pandas, Matplotlib, and PyTorch; ONNX export also needs the Python `onnx` package. The Double-DQN experiment supplies its own [requirements](scratch/uav-isac-drl/requirements.txt).
+
+The checked-out [`VERSION`](VERSION) is `3-dev`. The [module dependency guide](contrib/oran/README.md#ml-support) documents ONNX Runtime 1.14.1 and LibTorch 2.2.2 setup through `LIBONNXPATH` and `LIBTORCHPATH`. Record the actual versions used for each experiment.
+
+**Current build dependency:** `oran-nr-uav-xhaul-autonomy-example.cc` includes the ONNX Runtime C++ API unconditionally. Consequently, building that target or the complete enabled example set requires ONNX Runtime even when AI switching is disabled at runtime. Setting a runtime flag to zero does not remove the compile-time dependency. Basic non-ONNX targets can be built individually.
+
+## Build
+
+Clone the complete repository and configure it from the repository root:
+
+```bash
+git clone https://github.com/AwanthiJayasundara/ns-3-dev-nr-oran.git
+cd ns-3-dev-nr-oran
+
+./ns3 configure --build-profile=optimized --enable-logs --enable-examples --enable-tests
+```
+
+Start with one NR/O-RAN target:
+
+```bash
+./ns3 build oran-nr-tn-rsrp-handover-example
+./ns3 run "oran-nr-tn-rsrp-handover-example"
+```
+
+After installing the dependencies required by the other examples, build the complete configured tree:
+
+```bash
+./ns3 build
+```
+
+The bundled O-RAN module already contains this project's extensions. Use its [dependency instructions](contrib/oran/README.md#ml-support) without replacing it with a fresh upstream clone. The Python `onnx` export package and the ONNX Runtime C++ inference library serve different parts of the workflow.
+
+## Run
+
+The main NR examples are grouped below. Run any target from the repository root with `./ns3 run`.
+
+### RSRP and load-aware handover
+
+```bash
+./ns3 run "oran-nr-tn-rsrp-handover-example"
+./ns3 run "oran-nr-ntn-rsrp-handover-example"
+./ns3 run "oran-nr-uav-rsrp-handover-example"
+./ns3 run "oran-nr-uav-load-aware-rsrp-handover-example"
+```
+
+### UAV and ground-user scenarios
+
+```bash
+./ns3 run "oran-nr-uav-ground-traffic-handover-example"
+./ns3 run "oran-nr-uav-ground-qos-handover-example"
+./ns3 run "oran-nr-uav-ground-fronthaul-handover-example"
+./ns3 run "oran-nr-tn-ntn-load-aware-handover-example"
+./ns3 run "oran-nr-tn-ntn-xr-handover-example"
+./ns3 run "oran-nr-tn-ntn-uav-mobility-handover-example"
+```
+
+### xHaul-aware UAV autonomy comparison
+
+The [scenario runner](contrib/oran/examples/run-uav-xhaul-autonomy-scenarios.sh) executes four 120-second cases with four terrestrial gNBs:
+
+| Run label | Deployment mode | UEs | UAV gNBs | Conditions |
+| --- | --- | --- | --- | --- |
+| `clean` | `tn-only` | 20 monitored + 50 background | 0 | Healthy terrestrial reference. |
+| `healthy-xhaul` | `tn-uav` | 50 monitored + 50 background | 3 | Additional aerial access with healthy donor backhaul. |
+| `distance-loss-no-sat` | `tn-uav` | 50 monitored + 50 background | 3 | UAV mission movement and distance-dependent donor loss, without satellite fallback. |
+| `distance-loss-sat` | `tn-uav-satellite` | 50 monitored + 50 background | 3 | The same distance-loss settings, with satellite fallback and the switching xApp. |
+
+The two distance-loss cases provide the intended matched fallback comparison. The four cases as a whole have different populations and mission settings, so their differences cannot all be attributed to adding UAVs or satellite fallback.
+
+Run the four cases from the repository root after setting up ONNX Runtime:
+
+```bash
+bash contrib/oran/examples/run-uav-xhaul-autonomy-scenarios.sh
+```
+
+Repeat them with explicit random-run identifiers:
+
+```bash
+SEEDS="1 2 3 4" \
+  bash contrib/oran/examples/run-uav-xhaul-autonomy-scenarios.sh
+```
+
+The script maps `SEEDS` to ns-3's `RngRun`, not `RngSeed`, and appends the identifier to each run label. Preserve the common `RngRun` when comparing the two distance-loss cases.
+
+The committed distance-loss configuration starts UAV movement at 5 seconds, uses 25 m/s movement and a donor path-loss exponent of 5.6, and includes channel variation. It does not use a forced donor-outage window or an imposed RSRP penalty. Its donor-health threshold is **−100 dBm**; the separate initial-attachment, handover, and underserved-user thresholds are **−110 dBm**. These values describe the script in this checkout. Set and record the intended values explicitly for a different study.
+
+Outputs are written below `results/nr/tn-ntn/` unless `--output-parent-dir` changes the parent directory. Important files include:
+
+| Output | Interpretation |
+| --- | --- |
+| `qos-vs-time.txt` | Time-varying delay, jitter, throughput, and packet delivery ratio when FlowMonitor is enabled. |
+| `xhaul-autonomy-trace.csv` | Donor link quality, xHaul health, selected backhaul mode, and UAV autonomy state. |
+| `tn-infrastructure-trace.csv` | Terrestrial infrastructure state and transmit power. |
+| `handover-trace.tr`, `handover-failure-trace.tr` | Successful and failed handover events. |
+| `ml-ho-dataset.csv`, `ns3-oran-lm.log` | Candidate/decision records and O-RAN logic-module logs. |
+
+The TN-only case has no UAV donor links, so its xHaul trace contains only the header. `--quiet-timing=1` changes behaviour by disabling satellite monitoring and switching as well as logging; it is not an equivalent low-logging run. The reserved `--enable-hotspot-rf=1` path is not implemented. AI switching requires the switching xApp and a compatible exported model.
+
+### TN/NTN, security, and satellite-backhaul scenarios
+
+```bash
+./ns3 run "oran-nr-tn-ntn-rsrp-handover-example"
+./ns3 run "oran-nr-tn-ntn-hybrid-xr-example"
+./ns3 run "oran-nr-tn-ntn-baseline-handover-example"
+./ns3 run "oran-nr-tn-ntn-secrecy-handover-example"
+./ns3 run "oran-nr-tn-ntn-secrecy-onnx-handover-example"
+./ns3 run "oran-nr-uav-satellite-backhaul-example"
+./ns3 run "oran-nr-tn-ntn-uav-satellite-handover-example"
+./ns3 run "oran-nr-tn-uav-satellite-handover-example"
+./ns3 run "oran-nr-hybrid-tn-ntn-uav-satellite-handover-example"
+```
+
+The predictive UAV example requires a generated ONNX model. Use the complete command in the [ML workflow](#ml-workflow).
+
+### Detailed O-RAN logging
+
+After building with `--enable-logs`, enable the scenario's O-RAN information log to record load snapshots, time-to-trigger waits, handover commands, and low-RSRP rejections:
+
+```bash
+./ns3 run "oran-nr-tn-ntn-uav-satellite-handover-example \
+  --sim-time=40 --use-oran=1 --enable-oran-info-log=1 \
+  --enable-decision-csv=1 --enable-position-trace=1 \
+  --enable-handover-trace=1 --enable-handover-failure-trace=1"
+```
+
+Common outputs include position and RSRP traces, handover success/failure events, decision CSV files, FlowMonitor KPIs, `ns3-oran-lm.log`, and an SQLite report/command database. Exact output names depend on the selected example and command-line options.
+
+## ML workflow
+
+### Supervised heatmap training and ONNX inference
+
+Generate UE position traces, `ml-ho-dataset.csv`, and `ns3-oran-lm.log` with the selected scenario first. Use a Python environment with the heatmap-training dependencies installed. Set `TRACE_DIR` to the directory of that run, then train and export in one invocation:
+
+```bash
+TRACE_DIR="results/nr/tn-ntn/YOUR_RUN_DIRECTORY"
+MODEL_DIR="results/nr/tn-ntn/ml_uav_final"
+
+python3 train_uav_trajectory_final.py \
+  --ues1 "$TRACE_DIR/ues1-position-trace.tr" \
+  --ues2 "$TRACE_DIR/ues2-position-trace.tr" \
+  --ml-csv "$TRACE_DIR/ml-ho-dataset.csv" \
+  --log "$TRACE_DIR/ns3-oran-lm.log" \
+  --outdir "$MODEL_DIR" \
+  --train-ratio 0.60 --val-ratio 0.15 \
+  --lookback 4 --nx 24 --ny 12 \
+  --east-min -3000 --east-max 3000 \
+  --north-min -1500 --north-max 1500 \
+  --event-time-tolerance 2.5 --rsrp-thresh -120 \
+  --export-onnx --export-model cnn
+```
+
+Replace `YOUR_RUN_DIRECTORY` before running the command. The script evaluates persistence and trains MLP, CNN, and GRU predictors. `--export-model cnn` chooses which trained model to export; it does not restrict training to CNN. Export is part of the training invocation, so a later invocation with only export flags would train again using its supplied or default inputs.
+
+The generated CNN model is `$MODEL_DIR/best_cnn_predictor.onnx`. A GRU export uses `--export-model gru` and produces `best_gru_predictor.onnx`. This checkout does not contain the previously advertised `docs/models/best_cnn_predictor.onnx` artifact.
+
+Read the normalization and underserved-user threshold from the generated configuration before inference:
+
+```bash
+HEAT_NORM=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["normalization_max_count"])' "$MODEL_DIR/predictor_config.json")
+RSRP_THRESHOLD=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["rsrp_thresh_dbm"])' "$MODEL_DIR/predictor_config.json")
+
+./ns3 run "oran-nr-tn-ntn-uav-satellite-ml-load-handover-example \
+  --sim-time=120 --enable-predictive-uav=1 \
+  --uav-control-period=1 \
+  --uav-predictor-onnx=$MODEL_DIR/best_cnn_predictor.onnx \
+  --uav-heat-norm-max=$HEAT_NORM \
+  --uav-underserved-rsrp-thresh=$RSRP_THRESHOLD \
+  --db-file=oran-cnn-120.db --run-tag=cnn-120"
+```
+
+The command assumes training traces sampled once per second and sets `--uav-control-period=1` to match. For a dataset with another map interval, set this flag to that interval; the C++ example otherwise defaults to two seconds.
+
+Keep the inference settings consistent with training: four input maps, a 24 × 12 grid, east coordinates −3000 to 3000 m, north coordinates −1500 to 1500 m, the geographic reference, observation interval, normalization, and RSRP threshold. The C++ example fixes several shape and geometry settings in its implementation rather than exposing every setting as a command-line option. Use distinct database files and run tags when comparing models.
+
+**Model-selection scope:** the best epoch within each architecture is selected by validation loss. However, the script's automatic `selected_runtime_model` and `--export-model selected` rank architectures using test centroid error, with test RMSE as a fallback. The automatic selection therefore uses the test period. For a final evaluation, predeclare the exported architecture or select it with a separate validation procedure, then evaluate on unseen runs. If persistence wins automatic selection, it produces no neural-network ONNX model.
+
+### UAV sensing and communication with Double DQN
+
+The [UAV–ISAC experiment](scratch/uav-isac-drl/README.md) provides a separate sequential reinforcement-learning workflow with an ns-3 environment, a mock environment for software checks, checkpoint selection, and matched-seed evaluation.
+
+Inside an activated Python virtual environment:
+
+```bash
+python3 -m pip install -r scratch/uav-isac-drl/requirements.txt
+./ns3 build uav-isac-drl -j 4
+
+python3 scratch/uav-isac-drl/random_policy_smoke.py \
+  --episodes 1 --seed 1001 --simulation-time 40 \
+  --output results/uav-isac-drl/random-smoke-001
+```
+
+This command checks interaction with ns-3 using a random policy. Follow the experiment README for actual Double-DQN training, validation-based checkpoint selection, and frozen-policy evaluation. Output episode directories are immutable, so choose a fresh output path for each campaign. Short checks and the preserved small pilot do not establish an improvement over the baseline policies.
+
+## Evaluation metrics
+
+Depending on the scenario, the framework records:
+
+- throughput, end-to-end delay, jitter, packet delivery ratio, and packet loss ratio;
+- RSRP/RSRQ, SINR, serving-cell association, and cell load;
+- handover attempts, successes, failures, and ping-pong events;
+- UE and UAV trajectories;
+- satellite-backhaul state; and
+- ML training history and predictor-comparison results.
+
+NR simulations can be substantially slower than LTE simulations because the 3GPP channel model, fading, beamforming, bandwidth-part processing, OFDMA scheduling, mobility, and frequent tracing add computational cost. Use an optimized build and disable unneeded traces for large experiments.
+
+## Project status
+
+| Component | Status in this checkout |
+| --- | --- |
+| NR-compatible O-RAN reporting, repositories, commands, and RSRP/load-aware handover | Implemented in the simulator. |
+| UAV mobility, terrestrial/satellite backhaul selection, and secrecy-aware scenarios | Scenario implementations are included; enabled behaviour depends on the selected target and flags. |
+| Supervised CNN/MLP/GRU heatmap prediction | Training/export code and an inference example are included. Generate a compatible model before running prediction. |
+| Backhaul imitation and proactive handover prediction | Training/benchmark scripts are included; classification accuracy and network KPI improvement are separate evaluation questions. |
+| UAV–ISAC Double DQN | ns-3 environment, agent, training and evaluation tools are included. The subdirectory README documents the pilot's limits. |
+| Mixed-service PPO with Lyapunov guidance | Companion Python controller work; full integration into these ns-3/O-RAN targets remains a separate step. |
+| External Near-RT RIC and UCD NetsLab integration | Planned interface and validation work, described below. |
+
+Report the exact commit, scenario, configuration, training/evaluation split, and matched random-run identifiers with any result. A software smoke check, a prediction benchmark, and a network-performance evaluation provide different kinds of evidence.
+
+## Future external-RIC and testbed integration
+
+The following is the planned integration and validation architecture. It does not describe a completed external-RIC deployment of this checkout.
 
 ### Relationship to an srsRAN Near-RT RIC testbed
 
@@ -63,18 +394,18 @@ For the tutorial-style testbed, the external prerequisites are Ubuntu, srsRAN Pr
 
 Interoperability work should pin the exact srsRAN, RIC, service-model, and E2AP versions. The referenced tutorial describes E2AP/E2SM/KPM/RC revision 3 and notes implementation limitations; compatibility must be rechecked against the versions used in each experiment.
 
-## Target UCD NetLab implementation
+### Target UCD NetsLab implementation
 
-The ultimate research target is to transfer the handover policy developed in ns-3 into a UAV handover-optimisation xApp and validate it on the [UCD NetLab 6G AI-RAN Security Test Network](https://netslab.ucd.ie/testbed/). NetLab is based on **OpenAirInterface (OAI)** rather than srsRAN, so the OAI E2 agent and its supported service-model versions must be used for the final integration. The srsRAN tutorial above remains a useful operational reference for E2 setup, subscriptions, metrics, packet capture, and component startup order.
+The ultimate research target is to transfer the handover policy developed in ns-3 into a UAV handover-optimisation xApp and validate it on the [UCD NetsLab 6G AI-RAN Security Test Network](https://netslab.ucd-cs.ie/testbed/). NetsLab is based on **OpenAirInterface (OAI)** rather than srsRAN, so the OAI E2 agent and its supported service-model versions must be used for the final integration. The srsRAN tutorial above remains a useful operational reference for E2 setup, subscriptions, metrics, packet capture, and component startup order.
 
-### Target end-to-end architecture
+#### Target end-to-end architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph OFF[Offline development and reproducible training]
     NS3[ns-3 + 5G-LENA + ns-O-RAN\nTN/NTN and UAV scenarios]
     DATA[(Simulation traces\nradio + QoS + load + mobility + HO)]
-    TRAIN[Policy design and ML training\nbaselines + CNN/GRU + multi-objective model]
+    TRAIN[Policy design and ML training\nbaselines + forecasts + learned control]
     ART[Versioned policy/model artifact\nfeatures + units + thresholds + checksum]
     NS3 --> DATA --> TRAIN --> ART
   end
@@ -89,7 +420,7 @@ flowchart LR
     XAPP -->|RC control request| E2T
   end
 
-  subgraph RAN[UCD NetLab OAI 5G/O-RAN domain]
+  subgraph RAN[UCD NetsLab OAI 5G/O-RAN domain]
     CORE[CN5G]
     CU[O-CU / E2 node]
     DU1[Serving O-DU]
@@ -122,7 +453,7 @@ flowchart LR
 
 The solid E2 control path is for RAN handover decisions. A request to physically reposition a UAV is a different control problem and must pass through an approved flight controller and safety supervisor; it should not be treated as an ordinary E2 handover command.
 
-### xApp decision loop
+#### xApp decision loop
 
 For each UE and decision interval, the target xApp should:
 
@@ -130,22 +461,22 @@ For each UE and decision interval, the target xApp should:
 2. join KPM data with UE/UAV telemetry using synchronized timestamps and stable identifiers;
 3. maintain a short history window for mobility and trend prediction;
 4. filter candidate cells by availability, minimum radio quality, capacity, security policy, and UAV-energy constraints;
-5. score the remaining candidates using the selected baseline or learned multi-objective policy;
+5. score the remaining candidates using the selected baseline or learned policy;
 6. apply hysteresis, time-to-trigger, confidence, cooldown, and ping-pong protection;
 7. issue a supported E2SM-RC handover/control request, or fall back to a documented non-E2 test API if the selected OAI release lacks that action;
 8. correlate the request with RRC/E2 outcomes and record success, failure cause, interruption time, and post-handover QoS; and
 9. enter a safe fallback mode if measurements are stale, the model fails, identifiers cannot be resolved, or control acknowledgement times out.
 
-The first testbed version should be deterministic and explainable: reproduce the RSRP-plus-hysteresis baseline, then add cell load, and only then deploy the learned multi-objective policy. This staged approach gives each later result a defensible baseline.
+The first testbed version should be deterministic and explainable: reproduce the RSRP-plus-hysteresis baseline, then add cell load, and only then deploy the selected learned policy. This staged approach gives each later result a defensible baseline.
 
-### Resources already described by UCD NetLab
+#### Resources already described by UCD NetsLab
 
 The public NetLab page identifies the following resources:
 
 | Resource | Intended role in this research |
 |---|---|
 | OAI CN5G | Registration, sessions, mobility anchoring, and user-plane connectivity |
-| O-CU and five O-DUs | Multi-cell RAN processing and potential E2-node placement |
+| O-CU and O-DUs | Multi-cell RAN processing and potential E2-node placement |
 | Benetel indoor/outdoor O-RUs | At least two radio cells are required for a handover experiment |
 | Dell edge servers, including a Precision 7920 | Near-RT RIC, xApp, data collection, inference, and experiment orchestration |
 | Two NI Ettus B200 USRPs and one NI Ettus X410 SDR | Controlled radio experiments, emulation, or additional RF endpoints, subject to the selected topology |
@@ -156,7 +487,7 @@ The public NetLab page identifies the following resources:
 
 These resources are reported by the testbed website; their availability, exact models, firmware, supported bands, and booking conditions must be confirmed before an experiment.
 
-### Resources and access that still need confirmation
+#### Resources and access that still need confirmation
 
 Before claiming an end-to-end xApp-controlled handover demonstration, confirm or provision:
 
@@ -173,7 +504,7 @@ Before claiming an end-to-end xApp-controlled handover demonstration, confirm or
 - secure model and xApp deployment, authentication/authorization, secrets management, audit logs, and an emergency stop/rollback procedure; and
 - experiment booking, spectrum/licence conditions, privacy review, risk assessment, and data-management approval.
 
-### Minimum experiment record
+#### Minimum experiment record
 
 Every run should preserve enough information to reproduce both the radio conditions and the xApp decision:
 
@@ -189,7 +520,7 @@ Every run should preserve enough information to reproduce both the radio conditi
 
 Personally identifying subscriber data should not be stored unless it is necessary and approved. Use pseudonymous experiment identifiers and document retention and access controls.
 
-### Validation sequence
+#### Validation sequence
 
 1. **Software-in-the-loop:** validate all policies in ns-3 using fixed seeds and identical scenarios.
 2. **RIC integration without radio control:** connect an xApp to emulated or replayed KPM data and verify subscriptions, timing, state, and logs.
@@ -198,206 +529,7 @@ Personally identifying subscriber data should not be stored unless it is necessa
 5. **Ground mobility test:** repeat with a modem moved through a documented path before introducing a drone.
 6. **Tethered/contained UAV test:** validate telemetry, timing, payload, radio behaviour, and safety fallback.
 7. **Approved free-flight experiment:** evaluate the xApp with geofencing, manual override, staged traffic load, and predefined abort criteria.
-8. **Comparative evaluation:** compare conventional handover, RSRP/hysteresis xApp, load-aware xApp, and the final multi-objective learned xApp using the same scenarios and statistical reporting.
-
-## Main extensions
-
-### NR support for ns-O-RAN
-
-- NR UE cell-information and RSRP/RSRQ reporters;
-- NR and LTE cell-load reports;
-- NR gNB and UE E2 node terminators;
-- NR-to-NR handover commands and trigger reports;
-- NR Fractional Frequency Reuse (FFR) algorithm and service access points;
-- CMM handover coordination and single-command-per-node control; and
-- generic and SQLite-backed O-RAN data repositories.
-
-Most O-RAN extensions are under [`contrib/oran`](contrib/oran). See the [module README](contrib/oran/README.md) for the lower-level model and API documentation.
-
-### Load-aware handover
-
-`OranLmNr2NrRsrpHandoverWithCellLoad` selects targets using:
-
-- an RSRP improvement and configurable hysteresis margin;
-- warm-up, command cooldown, and pending-handover timeout gates;
-- a minimum acceptable target RSRP;
-- an optional maximum number of UEs per cell; and
-- next-best-cell fallback when the strongest candidate is full.
-
-Setting `MaxUesPerCell` to `0` disables the capacity constraint. Pending handovers reserve target capacity so that several decisions in one RIC interval cannot overfill a cell.
-
-### Predictive UAV repositioning
-
-[`train_uav_trajectory_final.py`](train_uav_trajectory_final.py) converts UE trajectories and O-RAN events into time-ordered underserved-user heatmaps. It compares persistence, multilayer perceptron (MLP), convolutional neural network (CNN), and gated recurrent unit (GRU) predictors using chronological training, validation, and test partitions. Selected CNN or GRU models can be exported to ONNX and evaluated inside the simulation.
-
-## Requirements
-
-- A Linux environment suitable for building ns-3
-- CMake 3.20
-- SQLite 3.7.17 or later
-- The dependencies required by the bundled ns-3, NR/5G-LENA, and ns-O-RAN modules
-- ONNX Runtime 1.14.1 (optional, for ONNX inference)
-- PyTorch 2.2.2 and the Python training dependencies (optional, for ML training)
-
-The checked-out tree identifies itself as the ns-3 development version (`3-dev`). Optional ML dependencies are not required for the policy-based examples.
-
-## Build
-
-From the repository root:
-
-```bash
-./ns3 configure --build-profile=optimized --enable-logs --enable-examples --enable-tests
-./ns3 build
-```
-
-For dependency setup, optional ONNX/PyTorch integration, and module-specific build instructions, see [`contrib/oran/README.md`](contrib/oran/README.md).
-
-## Run
-
-The main NR examples are grouped below. Run any target from the repository root with `./ns3 run`.
-
-### RSRP and load-aware handover
-
-```bash
-./ns3 run "oran-nr-tn-rsrp-handover-example"
-./ns3 run "oran-nr-ntn-rsrp-handover-example"
-./ns3 run "oran-nr-uav-rsrp-handover-example"
-./ns3 run "oran-nr-uav-load-aware-rsrp-handover-example"
-```
-
-### UAV and ground-user scenarios
-
-```bash
-./ns3 run "oran-nr-uav-ground-traffic-handover-example"
-./ns3 run "oran-nr-uav-ground-qos-handover-example"
-./ns3 run "oran-nr-uav-ground-fronthaul-handover-example"
-./ns3 run "oran-nr-tn-ntn-load-aware-handover-example"
-./ns3 run "oran-nr-tn-ntn-xr-handover-example"
-./ns3 run "oran-nr-tn-ntn-uav-mobility-handover-example"
-```
-
-### xHaul-aware UAV autonomy comparison
-
-This scenario compares the same 100-UE experiment under three deployment modes:
-UE + TN only, UE + TN + UAV, and UE + TN + UAV + satellite. All three modes can
-use the same 15-30 s TN infrastructure degradation window, so the TN-only case
-shows when terrestrial service becomes insufficient. The UAV-to-ground TN donor
-link is treated as the wireless xHaul health indicator, so
-`xhaul-autonomy-trace.csv` records the estimated xHaul RSRP, xHaul state,
-satellite health, selected backhaul mode, and selected UAV autonomy mode.
-`tn-infrastructure-trace.csv` records the TN degradation state and applied TN
-gNB transmit power. When FlowMonitor is enabled, `qos-vs-time.txt` records QoS
-KPIs such as delay, jitter, throughput, and packet delivery ratio. Use
-`--rlc-mode=am` for the paper-comparison runs because it is more robust during
-long, loaded handover simulations.
-
-Run all three commented commands with:
-
-```bash
-bash contrib/oran/examples/run-uav-xhaul-autonomy-scenarios.sh
-```
-
-Or run each scenario separately:
-
-```bash
-# Scenario 1: UE + TN only with degraded TN infrastructure.
-# This is the stressed terrestrial baseline. No UAV cell node is active.
-./ns3 run "oran-nr-uav-xhaul-autonomy-example --deployment-mode=tn-only --sim-time=40 --num-uess1=50 --num-ground-ues=50 --num-tn-gnbs=4 --rlc-mode=am --enable-flow-monitor=1 --enable-position-trace=1 --enable-handover-trace=1 --enable-handover-failure-trace=1 --enable-decision-csv=1 --enable-oran-info-log=1 --tn-degradation-start=15 --tn-degradation-stop=30 --tn-degradation-penalty-db=15"
-
-# Scenario 2: UE + TN + UAV with degraded TN infrastructure and degraded xHaul.
-# UAVs are active cell nodes and their UAV-to-TN donor link is monitored as xHaul.
-./ns3 run "oran-nr-uav-xhaul-autonomy-example --deployment-mode=tn-uav --sim-time=40 --num-uess1=50 --num-ground-ues=50 --num-tn-gnbs=4 --num-ntn-gnbs=2 --rlc-mode=am --enable-flow-monitor=1 --enable-position-trace=1 --enable-handover-trace=1 --enable-handover-failure-trace=1 --enable-decision-csv=1 --enable-oran-info-log=1 --tn-degradation-start=15 --tn-degradation-stop=30 --tn-degradation-penalty-db=15 --xhaul-degradation-start=15 --xhaul-degradation-stop=30 --xhaul-degradation-penalty-db=35"
-
-# Scenario 3: UE + TN + UAV + satellite with the same degradation.
-# This adds satellite backhaul monitoring/fallback for continuity comparison.
-./ns3 run "oran-nr-uav-xhaul-autonomy-example --deployment-mode=tn-uav-satellite --sim-time=40 --num-uess1=50 --num-ground-ues=50 --num-tn-gnbs=4 --num-ntn-gnbs=2 --rlc-mode=am --enable-flow-monitor=1 --enable-position-trace=1 --enable-handover-trace=1 --enable-handover-failure-trace=1 --enable-decision-csv=1 --enable-oran-info-log=1 --enable-sat-backhaul-monitor=1 --tn-degradation-start=15 --tn-degradation-stop=30 --tn-degradation-penalty-db=15 --xhaul-degradation-start=15 --xhaul-degradation-stop=30 --xhaul-degradation-penalty-db=35"
-```
-
-Compare the runs using `qos-vs-time.txt`, `tn-infrastructure-trace.csv`,
-`xhaul-autonomy-trace.csv`, `handover-trace.tr`, `handover-failure-trace.tr`,
-and `ml-ho-dataset.csv` in the corresponding `results/nr/tn-ntn/...` output
-directory.
-
-### TN/NTN, security, and satellite-backhaul scenarios
-
-```bash
-./ns3 run "oran-nr-tn-ntn-rsrp-handover-example"
-./ns3 run "oran-nr-tn-ntn-hybrid-xr-example"
-./ns3 run "oran-nr-tn-ntn-baseline-handover-example"
-./ns3 run "oran-nr-tn-ntn-secrecy-handover-example"
-./ns3 run "oran-nr-tn-ntn-secrecy-onnx-handover-example"
-./ns3 run "oran-nr-uav-satellite-backhaul-example"
-./ns3 run "oran-nr-tn-ntn-uav-satellite-handover-example"
-./ns3 run "oran-nr-tn-ntn-uav-satellite-ml-load-handover-example"
-./ns3 run "oran-nr-tn-uav-satellite-handover-example"
-./ns3 run "oran-nr-hybrid-tn-ntn-uav-satellite-handover-example"
-```
-
-### Detailed O-RAN logging
-
-After building with `--enable-logs`, enable the scenario's O-RAN information log to record load snapshots, time-to-trigger waits, handover commands, and low-RSRP rejections:
-
-```bash
-./ns3 run "oran-nr-tn-ntn-uav-satellite-handover-example \
-  --sim-time=40 --use-oran=1 --enable-oran-info-log=1 \
-  --enable-decision-csv=1 --enable-position-trace=1 \
-  --enable-handover-trace=1 --enable-handover-failure-trace=1"
-```
-
-Common outputs include position and RSRP traces, handover success/failure events, decision CSV files, FlowMonitor KPIs, `ns3-oran-lm.log`, and an SQLite report/command database. Exact output names depend on the selected example and command-line options.
-
-## ML workflow
-
-Train the heatmap predictors after generating position traces and the ML handover dataset:
-
-```bash
-python3 train_uav_trajectory_final.py \
-  --ues1 results/nr/tn-ntn/<run>/ues1-position-trace.tr \
-  --ues2 results/nr/tn-ntn/<run>/ues2-position-trace.tr \
-  --ml-csv results/nr/tn-ntn/<run>/ml-ho-dataset.csv \
-  --log results/nr/tn-ntn/<run>/ns3-oran-lm.log \
-  --outdir results/nr/tn-ntn/ml_uav_final \
-  --train-ratio 0.60 --val-ratio 0.15 --event-time-tolerance 2.5
-```
-
-Export a predictor model for ONNX inference, or use the committed CNN model in
-`docs/models/best_cnn_predictor.onnx`:
-
-```bash
-python3 train_uav_trajectory_final.py \
-  --rsrp-thresh -120 --export-onnx --export-model selected
-```
-
-Then pass the committed CNN model to the predictive scenario:
-
-```bash
-./ns3 run "oran-nr-tn-ntn-uav-satellite-ml-load-handover-example \
-  --sim-time=120 --enable-predictive-uav=1 \
-  --uav-predictor-onnx=docs/models/best_cnn_predictor.onnx \
-  --uav-heat-norm-max=3 --uav-underserved-rsrp-thresh=-120 \
-  --db-file=oran-cnn-120.db --run-tag=cnn-120"
-```
-
-`--uav-heat-norm-max` must match `normalization_max_count` in the generated `predictor_config.json`, and the inference RSRP threshold must match the training threshold. Use distinct database files and run tags when comparing models.
-
-## Evaluation metrics
-
-Depending on the scenario, the framework records:
-
-- throughput, end-to-end delay, jitter, packet delivery ratio, and packet loss ratio;
-- RSRP/RSRQ, SINR, serving-cell association, and cell load;
-- handover attempts, successes, failures, and ping-pong events;
-- UE and UAV trajectories;
-- satellite-backhaul state; and
-- ML training history and predictor-comparison results.
-
-NR simulations can be substantially slower than LTE simulations because the 3GPP channel model, fading, beamforming, bandwidth-part processing, OFDMA scheduling, mobility, and frequent tracing add computational cost. Use an optimized build and disable unneeded traces for large experiments.
-
-## Project status
-
-Implemented work includes NR-compatible O-RAN reporting and control, RSRP/load-aware NR handover, TN/NTN and satellite-backhaul scenarios, secrecy-aware experiments, and CNN/GRU-based underserved-hotspot prediction.
-
-Ongoing research extends the framework toward multi-objective decision-making that jointly considers radio quality, handover stability, cell load, UAV energy, QoS, sensing information, and security risk. The target validation stage will package the decision logic as an xApp and connect it to the OAI-based UCD NetLab through a compatible Near-RT RIC after the required KPM/RC data and control mappings are implemented. Experimental features and results should be treated as research software rather than production network-control code.
+8. **Comparative evaluation:** compare conventional handover, RSRP/hysteresis xApp, load-aware xApp, and the final learned xApp using the same scenarios and statistical reporting.
 
 ## Citing
 
@@ -430,3 +562,4 @@ This work builds on the contributions of the ns-3, 5G-LENA, and ns-O-RAN communi
 ## Contributing
 
 Contributions and reproducible bug reports are welcome. Before submitting a change, build the affected targets, run relevant tests, and avoid committing generated databases, traces, model checkpoints, or result directories. General contribution guidance is available in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
